@@ -1,0 +1,17 @@
+{
+  "domain": "shutter_manager",
+  "name": "Shutter Manager",
+  "codeowners": [
+    "@zoic21"
+  ],
+  "dependencies": [
+    "cover",
+    "sun"
+  ],
+  "documentation": "https://github.com/zoic21/ha-shutter-manager",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/zoic21/ha-shutter-manager/issues",
+  "requirements": [],
+  "version": "0.1.0-dev.1"
+}

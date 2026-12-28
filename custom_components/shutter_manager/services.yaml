@@ -1,0 +1,21 @@
+status:
+  name: État des volets
+  description: Retourne la décision, la position et la prochaine échéance de chaque volet.
+  response:
+    optional: false
+set_auto:
+  name: Modifier le suivi automatique
+  description: Suspend le pilotage solaire ou réévalue les conditions du volet.
+  fields:
+    cover:
+      name: Volet
+      required: true
+      selector:
+        entity:
+          filter:
+            - domain: cover
+    enabled:
+      name: Automatique
+      required: true
+      selector:
+        boolean:
