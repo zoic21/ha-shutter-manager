@@ -1,4 +1,4 @@
-"""Solar decisions without I/O. Time and Home Assistant state reads are inputs."""
+"""Shutter decisions without I/O. Time and Home Assistant state reads are inputs."""
 
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -15,6 +15,8 @@ class Decision:
     source: str
     target: int | None = None
     wake: float | None = None
+    rule: str | None = None
+    scope: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +55,10 @@ def _release(active):
 
 def plan(cfg, get_state, now, active):
     """Decide whether shade is required. Never infer sun loss from missing data."""
+    if _matches(cfg, "inhibit", get_state) is not False:
+        return Decision("inhibited")
+    if "temperature" not in cfg:
+        return Decision("idle")
     start, end = cfg["start_month"], cfg["end_month"]
     in_season = (
         start <= now.month <= end
@@ -67,8 +73,6 @@ def plan(cfg, get_state, now, active):
         return Decision("night")
     if night is None or _state(sun) != "above_horizon":
         return Decision("missing_daylight")
-    if _matches(cfg, "inhibit", get_state) is not False:
-        return Decision("inhibited")
 
     stamp = now.timestamp()
     contacts = [get_state(entity) for entity in cfg["contacts"]]
@@ -122,14 +126,32 @@ def _closing_guard(cfg, get_state, stamp):
     return None
 
 
-def _manual_hold(memory, now, duration):
+def _apply_rules(decision, rules, actual):
+    """Local rules precede common rules. A closing veto still allows opening."""
+    if decision.source in ("inhibited", "window"):
+        return decision
+    veto = None
+    for rule in rules:
+        if rule is None:
+            continue
+        if rule.source != "block_close":
+            decision = rule
+            break
+        veto = veto or rule
+    if veto and decision.target is not None and decision.target < actual:
+        return replace(veto, wake=decision.wake)
+    return decision
+
+
+def _manual_hold(memory, now, cfg, get_state):
     """Retain the original start across evaluations and restarts, as in Climate Manager."""
     since = memory.manual_since
     if since is None:
         return None
-    if (
-        duration == "night"
-        and datetime.fromtimestamp(since, now.tzinfo).date() < now.date()
+    duration = cfg["manual_duration"]
+    if duration == "night" and (
+        datetime.fromtimestamp(since, now.tzinfo).date() < now.date()
+        or _night_started(cfg, get_state, since)
     ):
         return None
     until = since + duration * 60 if isinstance(duration, int) else None
@@ -138,7 +160,18 @@ def _manual_hold(memory, now, duration):
     return Decision("manual", wake=until)
 
 
-def control(cfg, get_state, now, memory, cover):
+def _night_started(cfg, get_state, since):
+    """A Stop issued during the night must not expire on the very next event."""
+    sun = get_state("sun.sun")
+    if _state(sun) == "below_horizon" and sun.last_changed.timestamp() > since:
+        return True
+    return (
+        _matches(cfg, "night", get_state)
+        and get_state(cfg["night"]["entity_id"]).last_changed.timestamp() > since
+    )
+
+
+def control(cfg, get_state, now, memory, cover, rules=()):
     """Return next memory, explanation and optional order. Only feedback confirms a move."""
     stamp = now.timestamp()
     device = get_state(cover)
@@ -152,7 +185,18 @@ def control(cfg, get_state, now, memory, cover):
     if actual is None or state not in ("open", "closed", "opening", "closing"):
         return memory, Decision("missing_cover"), None
 
-    decision = plan(cfg, get_state, now, memory.protected)
+    solar = plan(cfg, get_state, now, memory.protected)
+    decision = _apply_rules(solar, rules, actual)
+    # A rule can be closing a shutter outside solar hours. Protect access
+    # even if the condition ended while the command was in flight.
+    if (
+        memory.sent is not None
+        and memory.position != 100
+        and cfg["open_on_contact"]
+        and decision.source != "inhibited"
+        and any(_state(get_state(entity)) == "on" for entity in cfg["contacts"])
+    ):
+        decision = Decision("window", 100)
     window = decision.source == "window" and decision.target == 100
     if memory.sent is not None:
         deadline = memory.sent + CONFIRM_SECONDS
@@ -174,14 +218,14 @@ def control(cfg, get_state, now, memory, cover):
     ):
         memory = Memory(actual, manual_since=stamp)
 
-    if decision.source in ("night", "season"):
-        if cfg["manual_duration"] == "night":
+    if solar.source in ("night", "season"):
+        if not rules and cfg["manual_duration"] == "night":
             return Memory(actual), decision, None
-        memory = Memory(actual, manual_since=memory.manual_since)
+        memory = replace(memory, position=actual, protected=False)
 
     if memory.failed:
         return memory, Decision("unconfirmed"), None
-    hold = _manual_hold(memory, now, cfg["manual_duration"])
+    hold = _manual_hold(memory, now, cfg, get_state)
     if hold:
         # A later opening can still protect access. An already open window must
         # not immediately undo an explicit Stop or a switch to manual.
@@ -197,8 +241,16 @@ def control(cfg, get_state, now, memory, cover):
     if moving and not (window and state == "closing"):
         return memory, Decision("moving"), None
     target = decision.target
+    if decision.source == "rule" and target == actual:
+        memory = replace(memory, protected=False)
     if target is None or (actual == target and not (window and state == "closing")):
         return memory, decision, None
+    if (
+        target > actual
+        and decision.source == "rule"
+        and _matches(cfg, "night", get_state) is not False
+    ):
+        return memory, Decision("night"), None
     if target > actual and decision.source == "solar" and not memory.protected:
         return memory, Decision("already_shaded"), None
     if target < actual and (guard := _closing_guard(cfg, get_state, stamp)):

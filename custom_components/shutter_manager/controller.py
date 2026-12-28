@@ -21,6 +21,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 
+from .conditions import Rule
 from .engine import CONFIRM_SECONDS, Decision, Memory, control
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,18 +38,17 @@ class Controller:
         self.memory = {}
         self.status = {}
         self._watched = defaultdict(set)
+        self._rules = defaultdict(list)
         self._listeners = []
         self._timers = {}
         self._queued = set()
         self._ready = False
         for key, cfg in shutters.items():
-            entities = {
-                key,
-                "sun.sun",
-                cfg["sunlight"],
-                cfg["temperature"],
-                *cfg["contacts"],
-            }
+            entities = {key, *cfg["contacts"]}
+            if "temperature" in cfg:
+                entities.update((cfg["sunlight"], cfg["temperature"]))
+            if "temperature" in cfg or cfg["manual_duration"] == "night":
+                entities.add("sun.sun")
             for option in ("night", "away", "inhibit"):
                 if option in cfg:
                     entities.add(cfg[option]["entity_id"])
@@ -59,14 +59,36 @@ class Controller:
                 Memory() if cfg["observe_only"] else Memory(**saved.get(key, {}))
             )
 
-    @callback
-    def start(self):
-        self._listeners = [
-            async_track_state_change_event(self.hass, self._watched, self._change),
-            self.hass.bus.async_listen(EVENT_CALL_SERVICE, self._service),
-            self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self.stop),
-        ]
+    async def async_start(self, common=()):
+        """Compile local rules first and share each common tree across its targets."""
+        try:
+            for key, cfg in self.shutters.items():
+                for item in cfg["rules"]:
+                    await self._add_rule(item, key)
+            for item in common:
+                await self._add_rule(item)
+        except BaseException:
+            self.stop()
+            raise
+        self._listeners.extend(
+            [
+                async_track_state_change_event(self.hass, self._watched, self._change),
+                self.hass.bus.async_listen(EVENT_CALL_SERVICE, self._service),
+                self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self.stop),
+            ]
+        )
         self._listeners.append(async_at_started(self.hass, self._startup))
+
+    async def _add_rule(self, item, cover=None):
+        if not item.get("enabled", True):
+            return
+        rule = Rule(item, cover)
+        self._listeners.append(rule.close)
+        await rule.prepare(self.hass, self._queue)
+        for key in rule.targets:
+            self._rules[key].append(rule)
+        for entity, _, _ in rule.inputs:
+            self._watched[entity].update(rule.targets)
 
     @callback
     def _startup(self, _):
@@ -171,10 +193,19 @@ class Controller:
         get_state = self.hass.states.get
         device = get_state(key)
         previous = self.memory[key]
-        memory, decision, command = control(cfg, get_state, now, previous, key)
+        deadlines = []
+        # Keep delays running even when a higher-priority rule masks this one.
+        matches = [
+            rule.evaluate(key, get_state, now, deadlines) for rule in self._rules[key]
+        ]
+        memory, decision, command = control(cfg, get_state, now, previous, key, matches)
         if command is not None:
             features = device.attributes.get("supported_features", 0)
-            unit = get_state(cfg["temperature"])
+            unit = (
+                get_state(cfg["temperature"])
+                if decision.source in ("solar", "release")
+                else None
+            )
             if (
                 not isinstance(features, int)
                 or not features & CoverEntityFeature.SET_POSITION
@@ -182,8 +213,7 @@ class Controller:
                 decision = Decision("unsupported")
                 command, memory = None, previous
             elif (
-                decision.source != "window"
-                and unit
+                unit
                 and unit.attributes.get("unit_of_measurement")
                 != UnitOfTemperature.CELSIUS
             ):
@@ -192,10 +222,16 @@ class Controller:
             elif cfg["observe_only"]:
                 command, memory = None, previous
         self._remember(key, memory)
-        due = memory.sent + CONFIRM_SECONDS if command is not None else decision.wake
+        if command is not None:
+            deadlines.append(memory.sent + CONFIRM_SECONDS)
+        if decision.wake is not None:
+            deadlines.append(decision.wake)
+        due = min(deadlines, default=None)
         self._arm(key, due)
         self.status[key] = {
             "source": decision.source,
+            "rule": decision.rule,
+            "scope": decision.scope,
             "target": decision.target,
             "actual": device.attributes.get("current_position") if device else None,
             "protected": memory.protected and memory.sent is None,

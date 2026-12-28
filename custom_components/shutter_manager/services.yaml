@@ -5,7 +5,7 @@ status:
     optional: false
 set_auto:
   name: Modifier le suivi automatique
-  description: Suspend le pilotage solaire ou réévalue les conditions du volet.
+  description: Suspend le pilotage automatique ou réévalue les règles et la protection solaire du volet.
   fields:
     cover:
       name: Volet

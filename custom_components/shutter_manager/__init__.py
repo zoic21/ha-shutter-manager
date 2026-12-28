@@ -1,4 +1,4 @@
-"""Event-driven solar protection for existing Home Assistant covers."""
+"""Event-driven rules and solar protection for existing Home Assistant covers."""
 
 import probatio as vol
 from homeassistant.core import SupportsResponse, callback
@@ -6,16 +6,23 @@ from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
 
 from .controller import Controller
-from .validation import validate
+from .validation import validate, validate_rules
 
 DOMAIN = "shutter_manager"
 
 
 def _shutters(items):
-    if not isinstance(items, dict) or not items:
+    if not isinstance(items, dict) or not items.keys() - {"common_rules"}:
         raise vol.Invalid("Au moins un volet est nécessaire")
     try:
-        return {key: validate(key, options) for key, options in items.items()}
+        shutters = {
+            key: validate(key, options)
+            for key, options in items.items()
+            if key != "common_rules"
+        }
+        common = items.get("common_rules", [])
+        validate_rules(common, shutters)
+        return {**shutters, "common_rules": common}
     except ValueError as exc:
         raise vol.Invalid(str(exc)) from exc
 
@@ -25,7 +32,10 @@ CONFIG_SCHEMA = vol.Schema({vol.Required(DOMAIN): _shutters}, extra=vol.ALLOW_EX
 
 async def async_setup(hass, config):
     store = Store(hass, 1, DOMAIN, atomic_writes=True)
-    controller = Controller(hass, config[DOMAIN], store, await store.async_load() or {})
+    shutters = config[DOMAIN].copy()
+    common = shutters.pop("common_rules")
+    controller = Controller(hass, shutters, store, await store.async_load() or {})
+    await controller.async_start(common)
     hass.data[DOMAIN] = controller
 
     async def status(call):
@@ -45,10 +55,9 @@ async def async_setup(hass, config):
         set_auto,
         vol.Schema(
             {
-                vol.Required("cover"): vol.In(config[DOMAIN]),
+                vol.Required("cover"): vol.In(shutters),
                 vol.Required("enabled"): bool,
             }
         ),
     )
-    controller.start()
     return True

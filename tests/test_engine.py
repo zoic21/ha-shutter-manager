@@ -291,3 +291,43 @@ def test_pending_release_takes_priority_over_longer_window_delay(s):
     m, d, cmd = step(s, Memory(20, True))
     assert d == Decision("wait_contact", wake=STAMP + 10) and cmd is None
     assert step(s, m, 10)[2] == 100
+
+
+def test_night_rearms_once_and_winter_keeps_manual(s):
+    rule = Decision("rule", 0, rule="Coucher", scope="common")
+    cfg = {**CFG, "start_month": 7}
+    manual = Memory(100, manual_since=STAMP - 60)
+    assert control(cfg, s.get, NOW, manual, KEY, [rule])[1].source == "manual"
+    s["sun.sun"] = state("below_horizon", 30)
+    assert control(cfg, s.get, NOW, manual, KEY, [rule])[2] == 0
+    stopped = Memory(100, manual_since=STAMP - 10)
+    assert control(cfg, s.get, NOW, stopped, KEY, [rule])[1].source == "manual"
+    cfg["manual_duration"] = "indefinite"
+    assert control(cfg, s.get, NOW, manual, KEY, [rule])[1].source == "manual"
+
+
+def test_rule_equal_to_solar_target_ends_ownership(s):
+    s[KEY] = state("open", current_position=20)
+    rule = Decision("rule", 20, rule="Sieste", scope="individual")
+    m, d, cmd = control(CFG, s.get, NOW, Memory(20, True), KEY, [rule])
+    assert not m.protected and d == rule and cmd is None
+    s["sensor.indoor"] = state(20)
+    assert step(s, m)[2] is None
+
+
+def test_rule_cannot_bypass_inhibit_night_or_contact_delay(s):
+    rule = Decision("rule", 0)
+    cfg = {**CFG, "inhibit": {"entity_id": "input_boolean.lock", "state": "on"}}
+    for value in ("on", "unavailable"):
+        s["input_boolean.lock"] = state(value)
+        assert control(cfg, s.get, NOW, Memory(), KEY, [rule])[1].source == "inhibited"
+    s["binary_sensor.left"] = state("off", 100)
+    assert control(CFG, s.get, NOW, Memory(), KEY, [rule])[1] == Decision(
+        "wait_contact", wake=STAMP + 500
+    )
+    s[KEY] = state("closed", current_position=0)
+    opening = Decision("rule", 100)
+    guard = Decision("block_close")
+    assert control(CFG, s.get, NOW, Memory(), KEY, [guard, opening])[2] == 100
+    s["input_select.house"] = state("Asleep")
+    assert control(CFG, s.get, NOW, Memory(), KEY, [opening])[2] is None

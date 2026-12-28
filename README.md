@@ -1,12 +1,11 @@
 # Shutter Manager
 
-Protection solaire locale pour les volets positionnables de Home Assistant.
-Chaque volet peut rester sans consigne. Il garde alors sa position.
+Pilotage local des volets positionnables dans Home Assistant, par règles et par
+protection solaire. Sans consigne, chaque volet garde sa position.
 
-Cette première version de développement se configure en YAML et fonctionne sans
-Climate Manager. Elle inclut le moteur, le suivi des ordres et deux actions de
-diagnostic et de pilotage. Le panneau graphique, les groupes et les horaires
-de réveil et de coucher restent à développer.
+La version de développement se configure en YAML et fonctionne sans installer
+Climate Manager. Le [suivi des jalons](JALONS.md) détaille les fonctions
+disponibles sur `dev` et les prochaines étapes proposées.
 
 ## Premier essai
 
@@ -33,10 +32,11 @@ shutter_manager:
     observe_only: true
 ```
 
-Ajouter chaque volet sous sa propre clé `cover.*`. Les seuls champs obligatoires
-sont `temperature` (sonde en °C) et `sunlight` (capteur binaire de soleil direct).
-Le volet doit fournir `current_position` et accepter `cover.set_cover_position`.
-La position du soleil provient de `sun.sun`.
+Ajouter chaque volet sous sa propre clé `cover.*`. Pour activer le solaire,
+renseigner ensemble `temperature` (sonde en °C) et `sunlight` (capteur binaire
+de soleil direct). La position du soleil provient de `sun.sun`. Un volet peut
+aussi fonctionner uniquement avec les règles, sans ces deux capteurs.
+Il doit fournir `current_position` et accepter `cover.set_cover_position`.
 
 **Par défaut, aucun mouvement.** Après les 60 secondes de démarrage, lancer
 `shutter_manager.status` dans les outils de développement. En observation, la
@@ -44,11 +44,89 @@ cible indique ce que le gestionnaire propose à cet instant. Il ne simule ni la
 confirmation du moteur ni la possession d’une protection déclenchée ailleurs.
 Une protection déjà en place ne donne donc pas lieu à une réouverture simulée.
 
-Pour piloter un premier volet, désactiver son ancien automatisme solaire, passer
+Pour piloter un premier volet, désactiver les anciens automatismes concernés, passer
 `observe_only` à `false` pour ce volet et redémarrer. Les commandes directes
 d’autres automatisations restent indépendantes. Conserver les scénarios
 d’urgence séparés. Le gestionnaire ne peut pas bloquer un ordre envoyé directement
 au volet par une autre intégration.
+
+## Règles communes et individuelles
+
+Dans cet exemple, en l’absence des occupants, la cuisine passe à 20 % et le
+bureau se ferme 30 minutes après le coucher du soleil. Si un invité occupe le
+bureau, la règle individuelle y suspend le pilotage. La cuisine reste gérée.
+Les deux volets sont en observation par défaut.
+
+```yaml
+shutter_manager:
+  common_rules:
+    - name: Soir en absence
+      conditions:
+        - condition: state
+          entity_id: input_select.mode_maison
+          state: "Absent"
+        - condition: sun
+          after: sunset
+          after_offset: "00:30:00"
+      targets:
+        cover.cuisine: 20
+        cover.bureau: close
+
+  cover.cuisine:
+    temperature: sensor.temperature_interieure
+    sunlight: binary_sensor.soleil_direct
+    contacts: [binary_sensor.fenetre_cuisine]
+
+  cover.bureau:
+    contacts: [binary_sensor.fenetre_bureau]
+    rules:
+      - name: Invité dans le bureau
+        conditions:
+          - condition: state
+            entity_id: input_boolean.invite_bureau
+            state: "on"
+        target: pause
+        required: true
+        deactivation: 5
+```
+
+Le moteur lit les règles dans l’ordre du YAML. Il prend la première consigne
+individuelle applicable, puis à défaut la première consigne commune qui cible
+ce volet. En dernier recours, il évalue la protection solaire si elle est
+configurée. Un volet ajouté ultérieurement ne reçoit une consigne commune
+qu’une fois ajouté à `targets`.
+
+| Cible | Effet |
+|---|---|
+| `open`, `close` ou entier de 0 à 100 | Ouvrir à 100 %, fermer à 0 % ou choisir un pourcentage d’ouverture. |
+| `pause` | Suspendre les consignes suivantes et le solaire tant que la règle s’applique. |
+| `block_close` | Continuer la recherche, en interdisant toute descente demandée par les règles suivantes ou par le solaire. Une remontée reste possible. |
+
+Les règles fonctionnent toute l’année. Elles s’appliquent tant que leurs
+conditions sont vraies, y compris au démarrage. À la fin d’une règle, le moteur
+réévalue les autres consignes sans restaurer automatiquement la position précédente.
+L’inhibition, la pause manuelle, le contrôle des contacts et l’attente de
+confirmation du moteur restent prioritaires. Si un état `night` est configuré,
+il empêche aussi une règle de remonter le volet tant qu’il est actif ou inconnu.
+
+### Conditions et délais
+
+- `conditions` accepte une condition ou une liste de conditions natives Home
+  Assistant. Une liste exige que toutes soient vraies. Les groupes `and`, `or`,
+  `not`, les états, seuils, horaires, zones, conditions solaires et modèles Jinja
+  utilisent les évaluateurs de Home Assistant. `trigger` nécessite un contexte
+  d’automatisation et n’est pas accepté ici.
+- `enabled: false` désactive une règle. Une règle activée doit avoir au moins
+  une condition active. Une configuration invalide bloque le chargement avant
+  toute commande.
+- `activation` et `deactivation` sont des minutes entières de 0 à 1440, par défaut
+  0. Une transition doit durer tout le délai. Un retour à l’état précédent
+  l’annule. Ces délais repartent au chargement. Le `for` d’une condition d’état
+  reste géré par Home Assistant.
+- Si une entrée explicite manque, même dans un groupe, la règle est ignorée
+  sans délai. Avec `required: true`, elle suspend les consignes de priorité
+  inférieure et indique `missing_rule_input`. Dans un modèle Jinja, traiter
+  explicitement les valeurs inconnues, par exemple avec `has_value()`.
 
 ## Paramètres par volet
 
@@ -61,12 +139,12 @@ au volet par une autre intégration.
 | `sun_minutes`, `shade_minutes` | 20, 20 | Durée continue avec puis sans soleil direct. |
 | `position`, `away_position` | 30, 0 | Pourcentage d’ouverture de 0 à 99. La position 100 correspond à l’ouverture complète. |
 | `contacts`, `contact_delay` | [], 10 | Capteurs binaires. Avant chaque descente, tous doivent être fermés depuis ce nombre de minutes. |
-| `open_on_contact` | true | De jour en saison, ouvrir à 100 % sur ouverture d’une fenêtre. Si désactivé, suspendre les ordres pendant l’ouverture. |
-| `away`, `night`, `inhibit` | aucune | Conditions d’état facultatives, au format de l’exemple. La première choisit la position d’absence. La deuxième réarme le suivi sans mouvement. La troisième bloque les nouveaux ordres tant qu’elle est vraie ou inconnue. |
-| `manual_duration` | night | Reprise la nuit, après un nombre entier de minutes ou à la demande avec `indefinite`. |
+| `open_on_contact` | true | En protection solaire, relever le volet de jour en saison si une fenêtre s’ouvre. Pendant un ordre en cours, une ouverture peut aussi inverser la descente hors saison. Désactiver cette option coupe la remontée automatique. |
+| `away`, `night`, `inhibit` | aucune | Conditions d’état facultatives, au format de l’exemple. La première choisit la position d’absence. La deuxième réarme le solaire et bloque les remontées par règle. La troisième bloque les nouveaux ordres tant qu’elle est vraie ou inconnue. |
+| `manual_duration` | night | Reprise au passage en nuit ou au changement de jour, après un nombre entier de minutes ou à la demande avec `indefinite`. |
 | `observe_only` | true | Calcul seul. Le passage en Auto ne désactive jamais cette option. |
 
-## Règles de décision
+## Protection solaire et suivi des mouvements
 
 - Le premier ordre solaire ne remonte jamais un volet déjà plus fermé. Une
   position constatée ne suffit pas à en revendiquer la fermeture.
@@ -82,7 +160,7 @@ au volet par une autre intégration.
   En cas d’échec, le gestionnaire signale `unconfirmed` et ne relance pas le moteur
   en boucle. Vérifier le volet avant de réactiver le suivi.
 - Une commande utilisateur ciblant directement l’entité, un Stop ou un écart
-  de position hors ordre en cours suspendent le solaire. Une nouvelle ouverture
+  de position hors ordre en cours suspendent le pilotage automatique. Une nouvelle ouverture
   de fenêtre peut encore relever le volet. Un Stop sur une fenêtre déjà ouverte
   reste respecté. Un arrêt physique sans événement pendant un trajet peut
   seulement être signalé comme non confirmé.
@@ -92,7 +170,8 @@ au volet par une autre intégration.
 ## Actions administrateur
 
 `shutter_manager.status` retourne par volet le motif (`source`), la cible, la
-position lue, les indicateurs `protected`, `pending`, `manual`, `observe_only`
+position lue, le nom de la règle retenue (`rule`) et sa portée (`scope` vaut
+`individual` ou `common`), les indicateurs `protected`, `pending`, `manual`, `observe_only`
 et la prochaine échéance éventuelle (`wake`, temps Unix en secondes).
 Les changements de capteur sont pris en compte même sans échéance.
 
@@ -103,7 +182,7 @@ data:
   enabled: true
 ```
 
-Une valeur `false` suspend le solaire pour la durée configurée.
+Une valeur `false` suspend les règles et le solaire pour la durée configurée.
 Une valeur `true` réévalue le volet après une pause ou un défaut.
 
 ## Développement
@@ -117,8 +196,8 @@ ruff format --check .
 python -m pytest -q
 ```
 
-Le moteur et les tests reprennent la séparation entre décision et commande,
-les contrôles de valeurs, la gestion des échéances et le démarrage de tests
-de [Climate Manager](https://github.com/zoic21/ha-climate-manager/tree/1a6c3bc2a922450629b6d911ea1eb27d26d79afe)
-sous licence MIT. Les tests d’intégration initialisent Home Assistant dans
-un dossier temporaire et remplacent les commandes des volets par un enregistreur.
+La compilation des conditions, les abonnements aux changements d’état, les
+échéances et les tests d’intégration sont adaptés de
+[Climate Manager](https://github.com/zoic21/ha-climate-manager/tree/4fdfd4c219eeaaf8f0562eb1e5bb877650a09a3f)
+sous licence MIT. Les tests démarrent Home Assistant dans un dossier temporaire
+et enregistrent les commandes sur des volets simulés.

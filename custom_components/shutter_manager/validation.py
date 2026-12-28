@@ -30,6 +30,7 @@ def number(value):
 
 
 DEFAULTS = {
+    "rules": [],
     "contacts": [],
     "contact_delay": 10,
     "open_on_contact": True,
@@ -50,6 +51,58 @@ DEFAULTS = {
 }
 
 
+def validate_rules(items, shutters=None):
+    """Validate the envelope. Home Assistant validates the conditions at setup."""
+    require(isinstance(items, list), "Liste de règles attendue")
+    key = "targets" if shutters is not None else "target"
+    allowed = {
+        "name",
+        "conditions",
+        key,
+        "enabled",
+        "activation",
+        "deactivation",
+        "required",
+    }
+    for item in items:
+        require(isinstance(item, dict) and item.keys() <= allowed, "Règle invalide")
+        name = item.get("name")
+        require(isinstance(name, str) and name.strip(), "Nom de règle manquant")
+        raw = item.get("conditions")
+        require(
+            isinstance(raw, (list, dict, str)) and raw,
+            f"{name} · conditions manquantes",
+        )
+        for flag in ("enabled", "required"):
+            require(
+                type(item.get(flag, False)) is bool,
+                f"{name} · booléen attendu ({flag})",
+            )
+        for delay in ("activation", "deactivation"):
+            minutes = item.get(delay, 0)
+            require(
+                type(minutes) is int and 0 <= minutes <= 1440,
+                f"{name} · délai invalide ({delay})",
+            )
+        targets = item.get(key)
+        if shutters is not None:
+            require(
+                isinstance(targets, dict)
+                and targets
+                and targets.keys() <= shutters.keys(),
+                f"{name} · liste de volets vide ou volet inconnu",
+            )
+            values = targets.values()
+        else:
+            values = [targets]
+        for target in values:
+            require(
+                target in ("open", "close", "pause", "block_close")
+                or (type(target) is int and 0 <= target <= 100),
+                f"{name} · cible invalide",
+            )
+
+
 def validate(cover, options):
     """Validate all settings before subscribing to any entity."""
     require(entity_id(cover, "cover"), "Volet invalide")
@@ -57,8 +110,10 @@ def validate(cover, options):
     allowed = {"temperature", "sunlight", "away", "night", "inhibit"}
     require(not options.keys() - DEFAULTS.keys() - allowed, "Option de volet inconnue")
     cfg = {**DEFAULTS, **options}
-    for key, domain in (("temperature", "sensor"), ("sunlight", "binary_sensor")):
-        require(entity_id(cfg.get(key), domain), f"Capteur invalide ({key})")
+    validate_rules(cfg["rules"])
+    if "temperature" in cfg or "sunlight" in cfg:
+        for key, domain in (("temperature", "sensor"), ("sunlight", "binary_sensor")):
+            require(entity_id(cfg.get(key), domain), f"Capteur invalide ({key})")
     for key in ("away", "night", "inhibit"):
         if key in cfg:
             test = cfg[key]
